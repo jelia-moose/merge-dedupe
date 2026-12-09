@@ -15,18 +15,54 @@ Exit codes: 0 ok, 1 bad input, 2 unusable arguments.
 """
 import argparse
 import csv
+import io
 import sys
 
 
+import re
+
+NULL_TOKENS = {"n/a", "na", "null", "none", "-", "--", "#n/a"}
+ID_HINT = re.compile(r"(^|[^a-z])(id|no|num|number|code|ref|invoice|order)([^a-z]|$)", re.I)
+
+
 def read_rows(path):
-    """Read a CSV as dicts. Tries utf-8-sig, falls back to latin-1 (never crashes on one bad byte)."""
+    """Read a CSV as dicts, keeping row numbers and every ragged row on record.
+
+    Returns (rows, header, ragged, blank_lines) where rows is [(row_no, dict)].
+    A short row is kept with the missing cells empty; a long row's extra cells
+    are reported by row number instead of vanishing into a None key.
+    """
     for enc in ("utf-8-sig", "latin-1"):
         try:
             with open(path, newline="", encoding=enc) as fh:
-                reader = csv.DictReader(fh)
-                if not reader.fieldnames:
+                text = fh.read()
+                if not text.strip():
+                    raise ValueError("empty file")
+                try:
+                    dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;|")
+                except csv.Error:
+                    dialect = csv.excel
+                reader = csv.reader(io.StringIO(text), dialect)
+                try:
+                    header = [h.strip().lstrip("\ufeff") for h in next(reader)]
+                except StopIteration:
                     raise ValueError("no header row")
-                return list(reader), [f.strip() for f in reader.fieldnames]
+                if not header:
+                    raise ValueError("empty header row")
+                rows, ragged, blank = [], [], 0
+                for no, cells in enumerate(reader, start=2):
+                    if not any((c or "").strip() for c in cells):
+                        blank += 1
+                        continue
+                    if len(cells) < len(header):
+                        ragged.append({"row": no, "kind": "short",
+                                       "fields": header[len(cells):]})
+                    elif len(cells) > len(header):
+                        ragged.append({"row": no, "kind": "long",
+                                       "fields": cells[len(header):]})
+                    rows.append((no, {h: (cells[i] if i < len(cells) else None)
+                                      for i, h in enumerate(header)}))
+                return rows, header, ragged, blank
         except UnicodeDecodeError:
             continue
     raise UnicodeDecodeError("utf-8/latin-1", b"", 0, 1, "cannot decode")
@@ -48,6 +84,10 @@ def merge(files, key, strip_plus=False, prefer_last=False):
         "blank_keys": 0,
         "duplicates": 0,
         "conflicts": 0,
+        "collisions": [],
+        "placeholders": {},
+        "ragged": [],
+        "blank_lines": 0,
     }
     columns = []
     order = []
@@ -55,10 +95,16 @@ def merge(files, key, strip_plus=False, prefer_last=False):
 
     for path in files:
         try:
-            rows, fields = read_rows(path)
+            rows, fields, ragged, blank = read_rows(path)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             sys.exit(1)
+
+        stats["blank_lines"] += blank
+        for r in ragged:
+            r["file"] = path
+            stats["ragged"].append(r)
+        id_cols = [f for f in fields if ID_HINT.search(f)]
 
         for f in fields:
             if f not in columns:
@@ -66,10 +112,12 @@ def merge(files, key, strip_plus=False, prefer_last=False):
 
         contributed = 0
         dropped = 0
-        for row in rows:
+        for no, row in rows:
             stats["rows_read"] += 1
-            if row.get(None):
-                stats["bad_rows"] += 1  # extra cells past the header land under the None key
+            for col, val in row.items():
+                t = (val or "").strip().lower()
+                if t in NULL_TOKENS:
+                    stats["placeholders"][t] = stats["placeholders"].get(t, 0) + 1
             k = norm_key(row.get(key), strip_plus)
             if not k:
                 stats["blank_keys"] += 1
@@ -78,6 +126,12 @@ def merge(files, key, strip_plus=False, prefer_last=False):
                 stats["duplicates"] += 1
                 dropped += 1
                 target = merged[k]
+                for idc in id_cols:
+                    new_v = (row.get(idc) or "").strip()
+                    old_v = (target.get(idc) or "").strip()
+                    if new_v and old_v and new_v.lower() != old_v.lower():
+                        stats["collisions"].append(
+                            {"key": k, "col": idc, "kept": old_v, "dropped": new_v, "row": no})
             else:
                 merged[k] = {}
                 order.append(k)
@@ -120,8 +174,24 @@ def write_report(path, key, merged, columns, order, stats):
     out.append(f"- Unique keys kept: {len(order)}")
     out.append(f"- Duplicates dropped: {stats['duplicates']}")
     out.append(f"- Rows with a blank key (skipped): {stats['blank_keys']}")
-    out.append(f"- Ragged rows (extra cells): {stats['bad_rows']}")
+    out.append(f"- Ragged rows: {len(stats['ragged'])}")
+    for r in stats["ragged"]:
+        if r["kind"] == "short":
+            out.append(f"  - row {r['row']}: short, missing columns kept empty: {', '.join(r['fields'])}")
+        else:
+            out.append(f"  - row {r['row']}: {len(r['fields'])} extra cells dropped: {', '.join(map(str, r['fields']))}")
+    if stats["blank_lines"]:
+        out.append(f"- Blank lines skipped: {stats['blank_lines']}")
     out.append(f"- Field conflicts on the same key: {stats['conflicts']}")
+    if stats["collisions"]:
+        out.append(f"- Key collisions (same key, different identifier): {len(stats['collisions'])}")
+        for c in stats["collisions"]:
+            out.append(f"  - {c['key']}: {c['col']} {c['kept']} vs {c['dropped']} (row {c['row']})")
+        out.append("  - a key collision means the dedupe key is not unique per record; "
+                   "pick a key that is, or those rows are separate records and one is being lost")
+    if stats["placeholders"]:
+        extra = ", ".join(f"{k} x{v}" for k, v in sorted(stats["placeholders"].items()))
+        out.append(f"- Placeholder values kept as-is (treated as data): {extra}")
     out.append(f"- Output columns: {', '.join(columns)}\n")
     out.append("## Per file\n")
     out.append("| file | rows | new keys | duplicates dropped |")
@@ -136,7 +206,7 @@ def write_report(path, key, merged, columns, order, stats):
 def main():
     ap = argparse.ArgumentParser(description="Merge CSVs, dedupe on a key, report what changed.")
     ap.add_argument("--key", required=True, help="column to dedupe on, e.g. email")
-    ap.add_argument("--out", required=True, help="merged CSV to write")
+    ap.add_argument("--out", "-o", required=True, help="merged CSV to write")
     ap.add_argument("--report", help="markdown report to write")
     ap.add_argument("--prefer-last", action="store_true", help="later files win field conflicts")
     ap.add_argument("--strip-plus", action="store_true", help="treat a+tag@x.com as a@x.com")
@@ -155,7 +225,10 @@ def main():
 
     print(f"kept {len(order)} unique rows from {stats['rows_read']} read; "
           f"dropped {stats['duplicates']} duplicates, {stats['blank_keys']} blank keys; "
-          f"{stats['conflicts']} field conflicts")
+          f"{stats['conflicts']} field conflicts; {len(stats['ragged'])} ragged rows; "
+          f"{len(stats['collisions'])} key collisions")
+    for c in stats["collisions"]:
+        print(f"  COLLISION {c['key']}: {c['col']} {c['kept']} vs {c['dropped']}", file=sys.stderr)
 
 
 if __name__ == "__main__":
