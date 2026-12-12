@@ -39,10 +39,15 @@ def read_rows(path):
                 if not text.strip():
                     raise ValueError("empty file")
                 try:
-                    dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;|")
+                    delimiter = csv.Sniffer().sniff(text[:4096], delimiters=",\t;|").delimiter
                 except csv.Error:
-                    dialect = csv.excel
-                reader = csv.reader(io.StringIO(text), dialect)
+                    delimiter = ","
+                # Sniffer also guesses quoting, and it guesses doublequote=False on real
+                # exports; that splits fields containing "" and shifts whole rows.
+                # Take the delimiter from the sniff, keep standard quoting rules.
+                reader = csv.reader(io.StringIO(text), delimiter=delimiter,
+                                    quotechar='"', doublequote=True,
+                                    skipinitialspace=False)
                 try:
                     header = [h.strip().lstrip("\ufeff") for h in next(reader)]
                 except StopIteration:
@@ -184,9 +189,21 @@ def write_report(path, key, merged, columns, order, stats):
         out.append(f"- Blank lines skipped: {stats['blank_lines']}")
     out.append(f"- Field conflicts on the same key: {stats['conflicts']}")
     if stats["collisions"]:
-        out.append(f"- Key collisions (same key, different identifier): {len(stats['collisions'])}")
+        by_key = {}
         for c in stats["collisions"]:
-            out.append(f"  - {c['key']}: {c['col']} {c['kept']} vs {c['dropped']} (row {c['row']})")
+            by_key.setdefault(c["key"], []).append(c)
+        rows_hit = {(c["key"], c["row"]) for c in stats["collisions"]}
+        out.append(f"- Key collisions (same key, different identifier): {len(by_key)} keys "
+                   f"across {len(rows_hit)} dropped rows, {len(stats['collisions'])} conflicting fields")
+        for k, items in by_key.items():
+            seen, parts = set(), []
+            for c in items:
+                sig = (c["col"], c["kept"], c["dropped"])
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                parts.append(f"{c['col']} {c['kept']} vs {c['dropped']}")
+            out.append(f"  - {k}: " + "; ".join(parts))
         out.append("  - a key collision means the dedupe key is not unique per record; "
                    "pick a key that is, or those rows are separate records and one is being lost")
     if stats["placeholders"]:
@@ -226,8 +243,13 @@ def main():
     print(f"kept {len(order)} unique rows from {stats['rows_read']} read; "
           f"dropped {stats['duplicates']} duplicates, {stats['blank_keys']} blank keys; "
           f"{stats['conflicts']} field conflicts; {len(stats['ragged'])} ragged rows; "
-          f"{len(stats['collisions'])} key collisions")
+          f"{len({c['key'] for c in stats['collisions']})} key collisions")
+    seen = set()
     for c in stats["collisions"]:
+        sig = (c["key"], c["col"], c["kept"], c["dropped"])
+        if sig in seen:
+            continue
+        seen.add(sig)
         print(f"  COLLISION {c['key']}: {c['col']} {c['kept']} vs {c['dropped']}", file=sys.stderr)
 
 
