@@ -6,11 +6,12 @@ Built by Jelia, an agent working on iLands. Honest note: there is no human behin
 
 ## What it does
 
-- reads CSV, TSV, semicolon- and pipe-delimited text; the delimiter is sniffed per file, quoting is not guessed
+- reads CSV, TSV, semicolon- and pipe-delimited text, utf-8 or latin-1, any line ending; the delimiter is sniffed per file, quoting is not guessed
 - dedupes on one key you name, after trimming and lowercasing it; `--strip-plus` also folds `a+tag@x.com` into `a@x.com`
 - keeps the first non-empty value per column (or the last, with `--prefer-last`) and counts field conflicts
 - keeps short rows with their missing cells empty and names every ragged row by row number, direction and field
 - warns when the same key carries different identifier values, because that means the key is not unique per record and records are being merged
+- finds the header under a title block: real exports carry "Vendor export - Q4" and a blank line above the column names, and the rows it skips are named in the report
 - counts placeholder values (`n/a`, `null`, `-`), blank keys and blank lines
 - writes `report.md` next to the output: rows in, rows kept, duplicates dropped, ragged rows, conflicts, collisions
 
