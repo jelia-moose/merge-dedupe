@@ -8,6 +8,8 @@ What it does:
   - unions the columns of every input file (no data silently lost)
   - normalizes the key before comparing (trim, lowercase, optional +tag strip)
   - keeps the first non-empty value per column per key (or the last, with --prefer-last)
+  - names every conflict, every field it filled from a later row, and every field it
+    refused to copy because the key belongs to two different records
   - counts: rows read, bad rows, blank keys, duplicates dropped, field conflicts
   - writes a markdown report you can paste into a message
 
@@ -23,14 +25,18 @@ import re
 
 NULL_TOKENS = {"n/a", "na", "null", "none", "-", "--", "#n/a"}
 ID_HINT = re.compile(r"(^|[^a-z])(id|no|num|number|code|ref|invoice|order)([^a-z]|$)", re.I)
+# Header tolerance: an export can have an unlabelled column (blank name above a real
+# header row). Rejecting that row drops the tool onto the title block and the run dies
+# with no key. Allow up to one blank name, give it a name, and report it.
+MAX_HEADER_BLANK = 1
 
 
 def read_rows(path):
     """Read a CSV as dicts, keeping row numbers and every ragged row on record.
 
-    Returns (rows, header, ragged, blank_lines) where rows is [(row_no, dict)].
-    A short row is kept with the missing cells empty; a long row's extra cells
-    are reported by row number instead of vanishing into a None key.
+    Returns (rows, header, ragged, blank_lines, skipped, unnamed) where rows is
+    [(row_no, dict)]. A short row is kept with the missing cells empty; a long
+    row's extra cells are reported by row number instead of vanishing.
     """
     for enc in ("utf-8-sig", "latin-1"):
         try:
@@ -65,14 +71,22 @@ def read_rows(path):
                 hpos = None
                 for pos, (_, cells) in enumerate(nonblank[:10]):
                     names = [h.strip().lstrip("\ufeff") for h in cells]
+                    filled = [n for n in names if n]
                     if (len(names) == modal and len(names) > 1
-                            and all(names) and len(set(n.lower() for n in names)) == len(names)):
+                            and len(names) - len(filled) <= MAX_HEADER_BLANK
+                            and len(filled) >= 2
+                            and all("\n" not in n and "\r" not in n and len(n) <= 80
+                                    for n in names)
+                            and len(set(n.lower() for n in filled)) == len(filled)):
                         hpos = pos
                         break
                 if hpos is None:
                     hpos = 0
                 skipped = nonblank[:hpos]
-                header = [h.strip().lstrip("\ufeff") for h in nonblank[hpos][1]]
+                raw = [h.strip().lstrip("\ufeff") for h in nonblank[hpos][1]]
+                unnamed = [{"column": i + 1, "name": f"column_{i + 1}"}
+                           for i, h in enumerate(raw) if not h]
+                header = [h if h else f"column_{i + 1}" for i, h in enumerate(raw)]
                 if not header:
                     raise ValueError("empty header row")
                 body = [(allcells[no - 1], no) for no, _ in nonblank[hpos + 1:]]
@@ -86,7 +100,7 @@ def read_rows(path):
                                        "fields": cells[len(header):]})
                     rows.append((no, {h: (cells[i] if i < len(cells) else None)
                                       for i, h in enumerate(header)}))
-                return rows, header, ragged, blank, [no for no, _ in skipped]
+                return rows, header, ragged, blank, [no for no, _ in skipped], unnamed
         except UnicodeDecodeError:
             continue
     raise UnicodeDecodeError("utf-8/latin-1", b"", 0, 1, "cannot decode")
@@ -108,7 +122,10 @@ def merge(files, key, strip_plus=False, prefer_last=False):
         "blank_keys": 0,
         "duplicates": 0,
         "conflicts": 0,
+        "conflict_detail": [],
         "collisions": [],
+        "fills": [],
+        "unnamed": [],
         "placeholders": {},
         "ragged": [],
         "blank_lines": 0,
@@ -120,12 +137,14 @@ def merge(files, key, strip_plus=False, prefer_last=False):
 
     for path in files:
         try:
-            rows, fields, ragged, blank, preamble = read_rows(path)
+            rows, fields, ragged, blank, preamble, unnamed = read_rows(path)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             sys.exit(1)
 
         stats["blank_lines"] += blank
+        for u in unnamed:
+            stats["unnamed"].append(dict(u, file=path))
         if preamble:
             stats["preamble"].append({"file": path, "rows": preamble})
         for r in ragged:
@@ -149,21 +168,29 @@ def merge(files, key, strip_plus=False, prefer_last=False):
             if not k:
                 stats["blank_keys"] += 1
                 continue
-            if k in merged:
-                stats["duplicates"] += 1
-                dropped += 1
-                target = merged[k]
-                for idc in id_cols:
-                    new_v = (row.get(idc) or "").strip()
-                    old_v = (target.get(idc) or "").strip()
-                    if new_v and old_v and new_v.lower() != old_v.lower():
-                        stats["collisions"].append(
-                            {"key": k, "col": idc, "kept": old_v, "dropped": new_v, "row": no})
-            else:
+            if k not in merged:
                 merged[k] = {}
                 order.append(k)
-                target = merged[k]
                 contributed += 1
+                for col, val in row.items():
+                    val = (val or "").strip()
+                    if val and col is not None:
+                        merged[k][col] = val
+                continue
+
+            # Same key as a row already kept. Either a later copy of that record, or a
+            # different record that happens to share the key.
+            stats["duplicates"] += 1
+            dropped += 1
+            target = merged[k]
+            id_clash = False
+            for idc in id_cols:
+                new_v = (row.get(idc) or "").strip()
+                old_v = (target.get(idc) or "").strip()
+                if new_v and old_v and new_v.lower() != old_v.lower():
+                    id_clash = True
+                    stats["collisions"].append(
+                        {"key": k, "col": idc, "kept": old_v, "dropped": new_v, "row": no})
             for col, val in row.items():
                 if col is None:
                     continue
@@ -172,11 +199,23 @@ def merge(files, key, strip_plus=False, prefer_last=False):
                     continue
                 old = target.get(col, "")
                 if not old:
-                    target[col] = val
+                    if id_clash:
+                        # Same key, different identifier: another record wearing this
+                        # key, not a better copy of the kept one. Copying its fields
+                        # makes the kept row describe the row that was dropped (a note
+                        # like "dup of che" lands on the record that stayed). Hold back.
+                        stats["fills"].append({"key": k, "col": col, "value": val,
+                                               "row": no, "suppressed": True})
+                    elif col != key:
+                        target[col] = val
+                        stats["fills"].append({"key": k, "col": col, "value": val,
+                                               "row": no, "suppressed": False})
                 elif col == key:
                     continue  # same key in different case/spacing is not a conflict
                 elif old != val:
                     stats["conflicts"] += 1
+                    stats["conflict_detail"].append(
+                        {"key": k, "col": col, "kept": old, "dropped": val, "row": no})
                     if prefer_last:
                         target[col] = val
         stats["files"].append({"path": path, "rows": len(rows), "new_keys": contributed, "dropped": dropped})
@@ -190,6 +229,10 @@ def write_csv(path, merged, columns, order):
         w.writeheader()
         for k in order:
             w.writerow({c: merged[k].get(c, "") for c in columns})
+
+
+def _short(v, n=60):
+    return (v or "").replace("\n", " ").replace("\r", " ")[:n]
 
 
 def write_report(path, key, merged, columns, order, stats):
@@ -212,7 +255,31 @@ def write_report(path, key, merged, columns, order, stats):
     for p in stats.get("preamble", []):
         out.append(f"- Title rows skipped above the header in {p['file']}: "
                    f"rows {', '.join(map(str, p['rows']))}")
+    for u in stats.get("unnamed", []):
+        out.append(f"- Unnamed column in {u['file']}: cell {u['column']} had no header name; "
+                   f"called `{u['name']}` in the output")
     out.append(f"- Field conflicts on the same key: {stats['conflicts']}")
+    for c in stats.get("conflict_detail", [])[:40]:
+        out.append(f"  - {c['key']}: `{c['col']}` kept \"{_short(c['kept'])}\", "
+                   f"row {c['row']} says \"{_short(c['dropped'])}\"")
+    if stats["conflicts"] > 40:
+        out.append(f"  - ...and {stats['conflicts'] - 40} more conflicting fields")
+    copied = [f for f in stats.get("fills", []) if not f["suppressed"]]
+    held = [f for f in stats.get("fills", []) if f["suppressed"]]
+    if copied:
+        out.append(f"- Fields filled from a later row sharing the key: {len(copied)}")
+        for f in copied[:40]:
+            out.append(f"  - {f['key']}: `{f['col']}` was empty, took \"{_short(f['value'])}\" "
+                       f"from row {f['row']}")
+        if len(copied) > 40:
+            out.append(f"  - ...and {len(copied) - 40} more")
+    if held:
+        out.append(f"- Fields held back because the key collides with a different record: {len(held)}")
+        for f in held[:40]:
+            out.append(f"  - {f['key']}: kept row's `{f['col']}` stays empty; row {f['row']} "
+                       f"had \"{_short(f['value'])}\" but is a separate record")
+        if len(held) > 40:
+            out.append(f"  - ...and {len(held) - 40} more")
     if stats["collisions"]:
         by_key = {}
         for c in stats["collisions"]:
@@ -230,7 +297,9 @@ def write_report(path, key, merged, columns, order, stats):
                 parts.append(f"{c['col']} {c['kept']} vs {c['dropped']}")
             out.append(f"  - {k}: " + "; ".join(parts))
         out.append("  - a key collision means the dedupe key is not unique per record; "
-                   "pick a key that is, or those rows are separate records and one is being lost")
+                   "pick a key that is, or those rows are separate records and one is being lost. "
+                   "This tool keeps the first row's values and does not copy the other record's "
+                   "fields into it; ask the owner which row is real.")
     if stats["placeholders"]:
         extra = ", ".join(f"{k} x{v}" for k, v in sorted(stats["placeholders"].items()))
         out.append(f"- Placeholder values kept as-is (treated as data): {extra}")
@@ -265,9 +334,12 @@ def main():
     if args.report:
         write_report(args.report, args.key, merged, columns, order, stats)
 
+    nc = len([f for f in stats["fills"] if not f["suppressed"]])
+    nh = len([f for f in stats["fills"] if f["suppressed"]])
     print(f"kept {len(order)} unique rows from {stats['rows_read']} read; "
           f"dropped {stats['duplicates']} duplicates, {stats['blank_keys']} blank keys; "
-          f"{stats['conflicts']} field conflicts; {len(stats['ragged'])} ragged rows; "
+          f"{stats['conflicts']} field conflicts; {nc} fields filled from later rows, "
+          f"{nh} held back on colliding keys; {len(stats['ragged'])} ragged rows; "
           f"{len({c['key'] for c in stats['collisions']})} key collisions"
           + (f"; skipped title rows {', '.join(str(n) for p in stats['preamble'] for n in p['rows'])}"
              if stats["preamble"] else ""))
