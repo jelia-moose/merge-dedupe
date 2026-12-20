@@ -31,7 +31,7 @@ ID_HINT = re.compile(r"(^|[^a-z])(id|no|num|number|code|ref|invoice|order)([^a-z
 MAX_HEADER_BLANK = 1
 
 
-def read_rows(path):
+def read_rows(path, key=None):
     """Read a CSV as dicts, keeping row numbers and every ragged row on record.
 
     Returns (rows, header, ragged, blank_lines, skipped, unnamed) where rows is
@@ -68,8 +68,18 @@ def read_rows(path):
                 from collections import Counter
                 widths = Counter(len(c) for _, c in nonblank[:50])
                 modal = widths.most_common(1)[0][0]
-                hpos = None
-                for pos, (_, cells) in enumerate(nonblank[:10]):
+                # Candidates first, then a choice. Two shapes look like a header and
+                # both can be modal width with one blank cell: the real header, and a
+                # title row of two labels over a three-column export. Choosing the
+                # first candidate alone turned that title row into the header and then
+                # died with no key. Among candidates, take the first one that actually
+                # carries the dedupe key column; if none does, keep the first candidate
+                # so the failure is reported against a real row.
+                def _norm(name):
+                    return name.strip().lower().replace("-", "_").replace(" ", "_")
+
+                cands = []
+                for pos, (no, cells) in enumerate(nonblank[:10]):
                     names = [h.strip().lstrip("\ufeff") for h in cells]
                     filled = [n for n in names if n]
                     if (len(names) == modal and len(names) > 1
@@ -78,11 +88,23 @@ def read_rows(path):
                             and all("\n" not in n and "\r" not in n and len(n) <= 80
                                     for n in names)
                             and len(set(n.lower() for n in filled)) == len(filled)):
-                        hpos = pos
-                        break
+                        cands.append((pos, no, names))
+                hpos = None
+                if key:
+                    want = _norm(key)
+                    for pos, no, names in cands:
+                        if want in [_norm(n) for n in names]:
+                            hpos = pos
+                            break
+                if hpos is None and cands:
+                    hpos = cands[0][0]
                 if hpos is None:
                     hpos = 0
                 skipped = nonblank[:hpos]
+                notes = [{"row": no,
+                          "why": f"passed the header checks but has no `{key}` column, "
+                                 f"so it was treated as a title row"}
+                         for pos, no, names in cands if pos < hpos]
                 raw = [h.strip().lstrip("\ufeff") for h in nonblank[hpos][1]]
                 unnamed = [{"column": i + 1, "name": f"column_{i + 1}"}
                            for i, h in enumerate(raw) if not h]
@@ -100,7 +122,7 @@ def read_rows(path):
                                        "fields": cells[len(header):]})
                     rows.append((no, {h: (cells[i] if i < len(cells) else None)
                                       for i, h in enumerate(header)}))
-                return rows, header, ragged, blank, [no for no, _ in skipped], unnamed
+                return rows, header, ragged, blank, [no for no, _ in skipped], unnamed, notes
         except UnicodeDecodeError:
             continue
     raise UnicodeDecodeError("utf-8/latin-1", b"", 0, 1, "cannot decode")
@@ -130,6 +152,8 @@ def merge(files, key, strip_plus=False, prefer_last=False):
         "ragged": [],
         "blank_lines": 0,
         "preamble": [],
+        "header_notes": [],
+        "failure": "",
     }
     columns = []
     order = []
@@ -137,12 +161,14 @@ def merge(files, key, strip_plus=False, prefer_last=False):
 
     for path in files:
         try:
-            rows, fields, ragged, blank, preamble, unnamed = read_rows(path)
+            rows, fields, ragged, blank, preamble, unnamed, notes = read_rows(path, key)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             sys.exit(1)
 
         stats["blank_lines"] += blank
+        for n in notes:
+            stats["header_notes"].append(dict(n, file=path))
         for u in unnamed:
             stats["unnamed"].append(dict(u, file=path))
         if preamble:
@@ -238,6 +264,8 @@ def _short(v, n=60):
 def write_report(path, key, merged, columns, order, stats):
     out = []
     out.append("# Merge report\n")
+    if stats.get("failure"):
+        out.append(f"**Did not merge.** {stats['failure']}\n")
     out.append(f"- Key: `{key}`")
     out.append(f"- Input files: {len(stats['files'])}")
     out.append(f"- Rows read: {stats['rows_read']}")
@@ -255,6 +283,8 @@ def write_report(path, key, merged, columns, order, stats):
     for p in stats.get("preamble", []):
         out.append(f"- Title rows skipped above the header in {p['file']}: "
                    f"rows {', '.join(map(str, p['rows']))}")
+    for n in stats.get("header_notes", []):
+        out.append(f"- Row {n['row']} of {n['file']} {n['why']}")
     for u in stats.get("unnamed", []):
         out.append(f"- Unnamed column in {u['file']}: cell {u['column']} had no header name; "
                    f"called `{u['name']}` in the output")
@@ -327,7 +357,13 @@ def main():
     merged, columns, order, stats = merge(args.files, args.key, args.strip_plus, args.prefer_last)
 
     if not order:
-        print(f"nothing merged: no row had a non-empty '{args.key}'", file=sys.stderr)
+        stats["failure"] = (f"No row had a non-empty '{args.key}', so there is no output "
+                            f"CSV. Header checks and every row read are named in the report; "
+                            f"the key you asked for may not be in this file under that name.")
+        if args.report:
+            write_report(args.report, args.key, merged, columns, order, stats)
+        print(f"nothing merged: no row had a non-empty '{args.key}'"
+              + (f"; report written to {args.report}" if args.report else ""), file=sys.stderr)
         sys.exit(1)
 
     write_csv(args.out, merged, columns, order)
