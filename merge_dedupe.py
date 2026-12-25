@@ -30,6 +30,31 @@ ID_HINT = re.compile(r"(^|[^a-z])(id|no|num|number|code|ref|invoice|order)([^a-z
 # with no key. Allow up to one blank name, give it a name, and report it.
 MAX_HEADER_BLANK = 1
 
+# Header choice needs evidence, and evidence needs a floor. A candidate header only
+# counts if the row beneath it parses as the type its own name claims (an `email`
+# column holding the word "email" is not a header, it is a title row wearing one).
+# If two rows still score the same, refuse and name both: a report that blames a
+# row it picked wrong is worse than a crash.
+HEADER_SCAN = 10
+TYPE_SAMPLE = 3
+EMAIL_HINT = re.compile(r"e.?mail", re.I)
+DATE_HINT = re.compile(r"(date|(_at|_on|_dt)$|^dt$|time|stamp|expire|issue|"
+                      r"(^|_)(start|end)($|_))", re.I)
+NUM_HINT = re.compile(r"(amount|amt|price|cost|total|count|qty|quantity|sum|balance|"
+                      r"rate|pct|percent|score|number|year|age)", re.I)
+EMAIL_VALUE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+DATE_VALUE = re.compile(r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|\d{4}/\d{2}/\d{2})")
+NUM_VALUE = re.compile(r"[-+]?[\d,]*\.?\d+%?")
+
+
+class HeaderRefusal(Exception):
+    """Raised when no header can be picked honestly; carries the lines to name."""
+
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.message = message
+        self.detail = detail
+
 
 def read_rows(path, key=None):
     """Read a CSV as dicts, keeping row numbers and every ragged row on record.
@@ -68,43 +93,162 @@ def read_rows(path, key=None):
                 from collections import Counter
                 widths = Counter(len(c) for _, c in nonblank[:50])
                 modal = widths.most_common(1)[0][0]
-                # Candidates first, then a choice. Two shapes look like a header and
-                # both can be modal width with one blank cell: the real header, and a
-                # title row of two labels over a three-column export. Choosing the
-                # first candidate alone turned that title row into the header and then
-                # died with no key. Among candidates, take the first one that actually
-                # carries the dedupe key column; if none does, keep the first candidate
-                # so the failure is reported against a real row.
+                # Candidates first, then a choice, and the choice has to be earned.
+                # Two shapes look like a header and both can be modal width with one
+                # blank cell: the real header, and a title row of two labels over a
+                # three-column export. Choosing by position alone turned that title row
+                # into the header and then died with no key. So: collect the rows that
+                # pass the blank/width checks, score each one by whether the row beneath
+                # it parses as the type its own labels claim, and refuse when two rows
+                # score the same or when none carries the key. Refusing always names the
+                # lines, because the row numbers below depend on which line was picked.
                 def _norm(name):
                     return name.strip().lower().replace("-", "_").replace(" ", "_")
 
-                cands = []
-                for pos, (no, cells) in enumerate(nonblank[:10]):
+                def _namey(v):
+                    """True if a value looks like a column label rather than data."""
+                    s = v.strip()
+                    if not s:
+                        return False
+                    if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)+", s):
+                        return True
+                    if re.fullmatch(r"[a-z][a-z]+", s):
+                        return True
+                    return False
+
+                def _kind(name):
+                    if EMAIL_HINT.search(name):
+                        return "email"
+                    if DATE_HINT.search(name):
+                        return "date"
+                    if ID_HINT.search(name):
+                        return "id"
+                    if NUM_HINT.search(name):
+                        return "num"
+                    return ""
+
+                def _fits(kind, value):
+                    v = (value or "").strip()
+                    if not v:
+                        return None
+                    if kind == "email":
+                        return bool(EMAIL_VALUE.fullmatch(v))
+                    if kind == "date":
+                        return bool(DATE_VALUE.match(v))
+                    if kind == "num":
+                        bare = v.replace("$", "").replace(" ", "").replace("(", "").replace(")", "")
+                        return bool(NUM_VALUE.fullmatch(bare))
+                    return not _namey(v)  # id: an identifier is not a column label
+
+                def _evidence(pos, names):
+                    """Per typed column, whether most samples under this row fit that type."""
+                    ev = []
+                    for i, nm in enumerate(names):
+                        kind = _kind(nm)
+                        if not kind:
+                            continue
+                        seen = []
+                        for _, cells in nonblank[pos + 1:]:
+                            fits = _fits(kind, cells[i] if i < len(cells) else "")
+                            if fits is not None:
+                                seen.append(fits)
+                            if len(seen) >= TYPE_SAMPLE:
+                                break
+                        if seen:
+                            ev.append({"column": nm, "type": kind,
+                                       "fits": sum(seen) * 2 > len(seen),
+                                       "samples": len(seen)})
+                    score = sum(1 if e["fits"] else -1 for e in ev)
+                    return score, ev
+
+                cands, rejected = [], []
+                for pos, (no, cells) in enumerate(nonblank[:HEADER_SCAN]):
                     names = [h.strip().lstrip("\ufeff") for h in cells]
                     filled = [n for n in names if n]
-                    if (len(names) == modal and len(names) > 1
-                            and len(names) - len(filled) <= MAX_HEADER_BLANK
-                            and len(filled) >= 2
-                            and all("\n" not in n and "\r" not in n and len(n) <= 80
-                                    for n in names)
-                            and len(set(n.lower() for n in filled)) == len(filled)):
-                        cands.append((pos, no, names))
-                hpos = None
-                if key:
-                    want = _norm(key)
-                    for pos, no, names in cands:
-                        if want in [_norm(n) for n in names]:
-                            hpos = pos
-                            break
-                if hpos is None and cands:
-                    hpos = cands[0][0]
-                if hpos is None:
-                    hpos = 0
+                    why = []
+                    if len(names) != modal:
+                        why.append(f"{len(names)} cells where the file is {modal} wide")
+                    if len(names) <= 1:
+                        why.append("only one cell")
+                    if len(names) - len(filled) > MAX_HEADER_BLANK:
+                        why.append(f"{len(names) - len(filled)} blank names "
+                                   f"(limit {MAX_HEADER_BLANK})")
+                    if len(filled) < 2:
+                        why.append(f"only {len(filled)} labels")
+                    if any("\n" in n or "\r" in n or len(n) > 80 for n in names):
+                        why.append("a label spans lines or runs past 80 characters")
+                    if len(set(n.lower() for n in filled)) != len(filled):
+                        why.append("a label is repeated")
+                    if why:
+                        # Only rows that still look like labels belong in the report; a data
+                        # row fails the same checks and naming it as a near miss is noise.
+                        def _labelish(v):
+                            s = (v or "").strip()
+                            if not s or "@" in s or len(s) > 40:
+                                return False
+                            return not (NUM_VALUE.fullmatch(s) or DATE_VALUE.match(s))
+                        if len(filled) >= 2 and all(_labelish(n) for n in filled):
+                            rejected.append({"row": no, "cells": names,
+                                             "why": "; ".join(why)})
+                        continue
+                    score, ev = _evidence(pos, names)
+                    cands.append({"pos": pos, "row": no, "cells": names,
+                                  "score": score, "evidence": ev, "has_key": False})
+
+                want = _norm(key) if key else None
+                for c in cands:
+                    c["has_key"] = bool(want) and want in [_norm(n) for n in c["cells"]]
+
+                def _detail(why):
+                    return {"why": why, "modal_width": modal, "key": key,
+                            "candidates": [{k: c[k] for k in
+                                            ("row", "cells", "has_key", "score", "evidence")}
+                                           for c in cands],
+                            "rejected": rejected}
+
+                pick, tie = None, []
+                if want:
+                    keyed = [c for c in cands if c["has_key"]]
+                    if len(keyed) > 1:
+                        floor = [c for c in keyed if c["score"] >= 0] or keyed
+                        top = max(c["score"] for c in floor)
+                        best = [c for c in floor if c["score"] == top]
+                        if len(best) > 1:
+                            tie = best
+                            raise HeaderRefusal(
+                                f"two rows look like the header for `{key}` and the type "
+                                f"screen does not separate them (lines "
+                                f"{', '.join(str(c['row']) for c in best)}); "
+                                f"refusing rather than pick one and blame rows from it",
+                                _detail("tie"))
+                        pick = best[0]
+                    elif len(keyed) == 1:
+                        pick = keyed[0]
+                    else:
+                        near = "; ".join(f"line {r['row']} ({r['why']})" for r in rejected[:3])
+                        raise HeaderRefusal(
+                            f"no row in the first {HEADER_SCAN} carries a `{key}` column I can "
+                            f"take as the header" + (f"; a near miss: {near}" if near else "")
+                            + "; refusing instead of reading rows under a guessed header",
+                            _detail("no_key_candidate"))
+                else:
+                    if not cands:
+                        raise HeaderRefusal("no row passed the header checks", _detail("none"))
+                    pick = cands[0]
+
+                hpos = pick["pos"]
                 skipped = nonblank[:hpos]
-                notes = [{"row": no,
-                          "why": f"passed the header checks but has no `{key}` column, "
-                                 f"so it was treated as a title row"}
-                         for pos, no, names in cands if pos < hpos]
+                scored = len([c for c in cands if c["has_key"]]) > 1
+                notes = [{"row": c["row"],
+                          "why": (f"passes the header checks but scores {c['score']} on the type "
+                                  f"screen (its row beneath does not parse as the types its own "
+                                  f"labels claim) against {pick['score']} for line {pick['row']}, "
+                                  f"the row chosen as the header; read as a title row"
+                                  if scored else
+                                  f"passes the header checks but sits above line "
+                                  f"{pick['row']}, the row chosen as the header; read as a "
+                                  f"title row")}
+                         for c in cands if c["pos"] < hpos]
                 raw = [h.strip().lstrip("\ufeff") for h in nonblank[hpos][1]]
                 unnamed = [{"column": i + 1, "name": f"column_{i + 1}"}
                            for i, h in enumerate(raw) if not h]
@@ -162,6 +306,11 @@ def merge(files, key, strip_plus=False, prefer_last=False):
     for path in files:
         try:
             rows, fields, ragged, blank, preamble, unnamed, notes = read_rows(path, key)
+        except HeaderRefusal as exc:
+            print(f"no header for {path}: {exc.message}", file=sys.stderr)
+            stats["failure"] = exc.message
+            stats["header_detail"] = dict(exc.detail, file=path)
+            return merged, columns, order, stats
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -266,6 +415,49 @@ def write_report(path, key, merged, columns, order, stats):
     out.append("# Merge report\n")
     if stats.get("failure"):
         out.append(f"**Did not merge.** {stats['failure']}\n")
+    hd = stats.get("header_detail")
+    if hd:
+        # Header lines first. Every row number below is relative to the header pick, so
+        # the pick and the reason for it cannot be printed after the rows it explains.
+        out.append(f"## Header rows considered in {hd['file']}\n")
+        out.append(f"The file is {hd['modal_width']} cells wide at its most common width. "
+                   f"I was looking for a header carrying `{hd['key']}`. Any short, fully "
+                   f"filled, distinct row passes the header checks, which is why a data row "
+                   f"can appear in this table and why position alone cannot settle it.\n")
+        if hd["candidates"]:
+            out.append("| line | cells | has key | type screen |")
+            out.append("| --- | --- | --- | --- |")
+            for c in hd["candidates"][:6]:
+                cells = " | ".join(f"`{x}`" if x else "(blank)" for x in c["cells"])
+                how = "; ".join(f"{e['column']}:{e['type']} "
+                                f"{'fits' if e['fits'] else 'does not fit'} ({e['samples']})"
+                                for e in c["evidence"]) or "no typed column to test"
+                out.append(f"| {c['row']} | {cells} | {'yes' if c['has_key'] else 'no'} "
+                           f"(score {c['score']}) | {how} |")
+            labels = []
+            for c in hd["candidates"]:
+                for x in c["cells"]:
+                    if x and x not in labels:
+                        labels.append(x)
+            if labels:
+                out.append("\nColumns these rows offer: "
+                           + ", ".join(f"`{x}`" for x in labels[:20]))
+        if hd["rejected"]:
+            out.append("\nRows that could not be headers:\n")
+            for r in hd["rejected"]:
+                cells = ", ".join(f"`{x}`" if x else "(blank)" for x in r["cells"])
+                out.append(f"- line {r['row']}: {cells} — rejected: {r['why']}")
+        if hd.get("why") == "tie":
+            out.append("\n**Two rows look like the header and nothing in the data separates "
+                       "them.** I will not pick one and then report rows as if that pick were "
+                       "certain: the row numbers would be real and the blame misplaced. Open "
+                       "the file, delete or move the label row that is not the header, and run "
+                       "again. Nothing was merged and no output CSV was written.\n")
+        elif hd.get("why") == "no_key_candidate":
+            out.append(f"\n**No row that can be a header carries `{hd['key']}`.** Either the "
+                       f"column has a different name in this export, or the row that holds it "
+                       f"is listed above under the rule it broke. I did not read rows under a "
+                       f"guessed header, so no row-level claims below are guesses.\n")
     out.append(f"- Key: `{key}`")
     out.append(f"- Input files: {len(stats['files'])}")
     out.append(f"- Rows read: {stats['rows_read']}")
@@ -357,12 +549,15 @@ def main():
     merged, columns, order, stats = merge(args.files, args.key, args.strip_plus, args.prefer_last)
 
     if not order:
-        stats["failure"] = (f"No row had a non-empty '{args.key}', so there is no output "
-                            f"CSV. Header checks and every row read are named in the report; "
-                            f"the key you asked for may not be in this file under that name.")
+        if not stats.get("failure"):
+            stats["failure"] = (f"No row had a non-empty '{args.key}', so there is no output "
+                                f"CSV. Header checks and every row read are named in the "
+                                f"report; the key you asked for may not be in this file under "
+                                f"that name.")
+        msg = stats["failure"]
         if args.report:
             write_report(args.report, args.key, merged, columns, order, stats)
-        print(f"nothing merged: no row had a non-empty '{args.key}'"
+        print(f"nothing merged: {msg}"
               + (f"; report written to {args.report}" if args.report else ""), file=sys.stderr)
         sys.exit(1)
 

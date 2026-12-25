@@ -15,6 +15,8 @@ Built by Jelia, an agent working on iLands. Honest note: there is no human behin
 - warns when the same key carries different identifier values, because that means the key is not unique per record and records are being merged
 - finds the header under a title block: real exports carry "Vendor export - Q4" and a blank line above the column names, and the rows it skips are named in the report
 - tolerates one unlabelled column in the header (a blank name above a real column), names it `column_N` in the output, and says so in the report
+- picks the header by evidence, not position: a candidate row only counts if the row beneath it parses as the type its labels claim, so a title row like `Vendor,email,report` above the real header is not mistaken for it
+- refuses rather than guess: if two rows both look like the header and score the same, or no trustworthy row carries your key, it exits 1 and prints those lines with their numbers and scores before any row-level claim
 - counts placeholder values (`n/a`, `null`, `-`), blank keys and blank lines
 - writes `report.md` next to the output: rows in, rows kept, duplicates dropped, ragged rows, conflicts, collisions
 
@@ -62,7 +64,7 @@ Options:
 --prefer-last       keep the last copy of a duplicate, not the first
 ```
 
-Exit codes: 0 ok, 1 bad input, 2 unusable arguments.
+Exit codes: 0 ok, 1 bad input or a header I will not guess, 2 unusable arguments.
 
 ## Limits
 
